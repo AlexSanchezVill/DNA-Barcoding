@@ -1,0 +1,156 @@
+from Bio import SeqIO, Align
+from Bio.Seq import Seq
+from Bio.SeqRecord import SeqRecord
+from collections import defaultdict
+import re
+
+# ========= 1. PARÁMETROS =========
+input_forward = "Forward_ITS.fasta"
+input_reverse = "Reverse_ITS.fasta"
+output_file = "Consenso ITS.fasta"
+
+ids_excluir = {
+    "PLACA4RBCL_B01_rbcLa-F", "PLACA4RBCL_B01_rbcLr590", "PLACA4RBCL_B04_rbcLa-F", "PLACA4RBCL_B04_rbcLr590",
+    "PLACA4RBCL_D01_rbcLa-F", "PLACA4RBCL_D01_rbcLr590", "PLACA4RBCL_D02_rbcLr590", "PLACA4RBCL_E03_rbcLr590",
+    "PLACA4RBCL_F04_rbcLr590", "PLACA4RBCL_G02_rbcLr590", "PLACA4RBCL_H04_rbcLr590", "PLACA4RBCL_H06_rbcLr590",
+    "PLACA5RBCL_B04_rbcLa-F", "PLACA5RBCL_B04_rbcLr590", "PLACA5RBCL_C01_rbcLa-F", "PLACA5RBCL_C01_rbcLr590",
+    "PLACA5RBCL_D01_rbcLa-F", "PLACA5RBCL_D01_rbcLr590", "PLACA5RBCL_D02_rbcLa-F", "PLACA5RBCL_D06_rbcLr590",
+    "PLACA5RBCL_E02_rbcLr590", "PLACA5RBCL_E03_rbcLa-F", "PLACA5RBCL_E03_rbcLr590", "PLACA5RBCL_E05_rbcLa-F",
+    "PLACA5RBCL_E05_rbcLr590", "PLACA5RBCL_E07_rbcLr590", "PLACA5RBCL_F03_rbcLa-F", "PLACA5RBCL_F03_rbcLr590",
+    "PLACA5RBCL_F04_rbcLa-F", "PLACA5RBCL_F04_rbcLr590", "PLACA5RBCL_G01_rbcLa-F", "PLACA5RBCL_G01_rbcLr590",
+    "PLACA5RBCL_G02_rbcLr590", "PLACA5RBCL_G03_rbcLr590", "PLACA5RBCL_G07_rbcLa-F", "PLACA5RBCL_G07_rbcLr590",
+    "PLACA5RBCL_G08_rbcLa-F", "PLACA5RBCL_G08_rbcLr590"
+}
+
+# ========= 2. FUNCIONES AUXILIARES =========
+SUFFIX_FORWARD = ["-F", "_F", "2U", "2F"]
+SUFFIX_REVERSE = ["r590", "3U", "3R", "_R"]
+ALL_SUFFIXES = SUFFIX_FORWARD + SUFFIX_REVERSE
+#lista IDs y match entres mismo ID
+def obtener_id_base_comun(seq_id):
+    for suf in ALL_SUFFIXES:
+        if seq_id.endswith(suf):
+            return seq_id[:-len(suf)]
+    match = re.match(r"(.+?)([-_]?F|[-_]?f|r590|3U|3R|2U|2F|[-_]?R|[-_]?r)$", seq_id)
+    return match.group(1) if match else seq_id
+#verificar si hay match y reporte de errores
+def obtener_tipo_direccion(seq_id):
+    if any(seq_id.endswith(suf) for suf in SUFFIX_FORWARD):
+        return "forward"
+    if any(seq_id.endswith(suf) for suf in SUFFIX_REVERSE):
+        return "reverse"
+    match_f = re.search(r"(2U|2F|[-_]?F|[-_]?f)$", seq_id)
+    match_r = re.search(r"(3U|3R|r590|[-_]?R|[-_]?r)$", seq_id)
+    if match_f:
+        return "forward"
+    if match_r:
+        return "reverse"
+    return None
+#secuencia consenso
+def generar_consenso_alineado(fwd_record, rev_record, aligner, min_overlap=20):
+    fwd_seq = Seq(str(fwd_record.seq).upper().replace("N", "").replace("-", "").strip())
+    rev_seq = Seq(str(rev_record.seq).upper().replace("N", "").replace("-", "").strip())
+    rev_comp_seq = rev_seq.reverse_complement()
+
+    if len(fwd_seq) < 30 or len(rev_comp_seq) < 30:
+        print(f"[AVISO] Secuencias demasiado cortas: {fwd_record.id}, {rev_record.id}")
+        return None
+
+    try:
+        alignment_iter = aligner.align(fwd_seq, rev_comp_seq)
+        best = next(iter(alignment_iter), None)
+    except Exception as e:
+        print(f"[ERROR] Fallo en alineamiento entre {fwd_record.id} y {rev_record.id}: {e}")
+        return None
+
+    if best is None:
+        print(f"[AVISO] No se encontró alineamiento entre {fwd_record.id} y {rev_record.id}")
+        return None
+
+    aligned_f = best.aligned[0]
+    overlap_len = sum(a[1] - a[0] for a in aligned_f)
+
+    if overlap_len < min_overlap:
+        print(f"[AVISO] Alineamiento muy corto ({overlap_len} bp) entre {fwd_record.id} y {rev_record.id}")
+        return None
+
+    aln_f = best.query
+    aln_r = best.target
+
+    consenso = ""
+    for f, r in zip(aln_f, aln_r):
+        if f == r:
+            consenso += f
+        elif f == "-":
+            consenso += r
+        elif r == "-":
+            consenso += f
+        else:
+            consenso += f  # prioriza forward
+
+    return consenso.replace("-", "")
+
+# ========= 3. LECTURA Y AGRUPACIÓN ==========
+print(">> Paso 1: Leyendo y agrupando secuencias...")
+grupos = defaultdict(dict)
+omitidas = []
+no_clasificadas = []
+
+for archivo in [input_forward, input_reverse]:
+    for record in SeqIO.parse(archivo, "fasta"):
+        if record.id in ids_excluir:
+            omitidas.append(record.id)
+            continue
+
+        base_id = obtener_id_base_comun(record.id)
+        direccion = obtener_tipo_direccion(record.id)
+
+        if direccion:
+            grupos[base_id][direccion] = record
+        else:
+            no_clasificadas.append(record.id)
+
+# ========= 4. ALINEAMIENTO Y CONSENSO ==========
+print(">> Paso 2: Ensamblando pares de secuencias...")
+
+aligner = Align.PairwiseAligner()
+aligner.mode = 'local'
+aligner.match_score = 2
+aligner.mismatch_score = -1
+aligner.open_gap_score = -5
+aligner.extend_gap_score = -2
+
+consensos = []
+fallidas = []
+
+for base_id, pares in sorted(grupos.items()):
+    if "forward" in pares and "reverse" in pares:
+        consenso_str = generar_consenso_alineado(pares["forward"], pares["reverse"], aligner)
+        if consenso_str:
+            record = SeqRecord(Seq(consenso_str), id=base_id,
+                               description=f"consenso de {pares['forward'].id} y {pares['reverse'].id}")
+            consensos.append(record)
+        else:
+            fallidas.append((base_id, "Fallo en alineamiento"))
+    else:
+        faltante = "forward" if "reverse" in pares else "reverse"
+        fallidas.append((base_id, f"Falta {faltante}"))
+
+# ========= 5. SALIDA Y REPORTE ==========
+print(f">> Paso 3: Guardando {len(consensos)} secuencias consenso en '{output_file}'...")
+SeqIO.write(consensos, output_file, "fasta")
+
+print("\n========== REPORTE FINAL ==========")
+print(f"✅ Secuencias consenso generadas: {len(consensos)}")
+
+if omitidas:
+    print(f"❌ Omitidas por exclusión: {len(omitidas)}")
+if fallidas:
+    print(f"⚠️ Fallidas (no ensambladas): {len(fallidas)}")
+    for base_id, motivo in sorted(fallidas):
+        print(f"  - {base_id}: {motivo}")
+if no_clasificadas:
+    print(f"❓ No clasificadas (sin sufijo detectado): {len(no_clasificadas)}")
+    for nc in no_clasificadas:
+        print(f"  - {nc}")
+print("===================================")

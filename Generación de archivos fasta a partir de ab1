@@ -1,0 +1,47 @@
+import os
+from Bio import SeqIO
+from Bio.Seq import Seq
+from Bio.SeqRecord import SeqRecord
+
+def recortar_por_calidad(secuencia, calidades, umbral):
+    # Encuentra primer índice con calidad >= umbral
+    inicio = next((i for i, q in enumerate(calidades) if q >= umbral), 0)
+    # Encuentra último índice con calidad >= umbral
+    fin = len(calidades) - next((i for i, q in enumerate(reversed(calidades)) if q >= umbral), 0)
+    return secuencia[inicio:fin], calidades[inicio:fin]
+
+def procesar_carpeta_ab1_y_generar_fasta(directorio, salida_fasta="secuencias_recortadas.fasta", umbral=20):
+    archivos = [f for f in os.listdir(directorio) if f.lower().endswith(".ab1")]
+    secuencias_recortadas = []
+
+    for archivo in archivos:
+        ruta = os.path.join(directorio, archivo)
+        registro = SeqIO.read(ruta, "abi")
+
+        secuencia_str = str(registro.seq)
+        calidades = registro.letter_annotations["phred_quality"]
+
+        secuencia_recortada, calidades_recortadas = recortar_por_calidad(secuencia_str, calidades, umbral)
+
+        if len(secuencia_recortada) == 0:
+            print(f" {archivo}  no tiene bases con calidad ≥ {umbral}")
+            continue
+
+        # Crear archivo fasta
+        record = SeqRecord(
+            Seq(secuencia_recortada),
+            id=os.path.splitext(archivo)[0],
+            description=f"calidad_prom={sum(calidades_recortadas)/len(calidades_recortadas):.2f}"
+        )
+        secuencias_recortadas.append(record)
+
+    # Guardar en archivo FASTA
+    if secuencias_recortadas:
+        SeqIO.write(secuencias_recortadas, salida_fasta, "fasta")
+        print(f"{len(secuencias_recortadas)} secuencias guardadas en '{salida_fasta}'")
+    else:
+        print(" No se generaron secuencias válidas.")
+
+# Carpeta de archivos .ab1
+directorio_ab1 = "Placas ITS-rbcL"
+procesar_carpeta_ab1_y_generar_fasta(directorio_ab1, salida_fasta="recortadasab5junio.fasta", umbral=20)
