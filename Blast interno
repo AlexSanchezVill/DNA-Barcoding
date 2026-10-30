@@ -1,0 +1,220 @@
+import os
+import re
+import io
+import subprocess
+import pandas as pd
+from Bio import SeqIO  
+
+# Blast
+blastn_path = r"C:\Users\Alexander\Downloads\ncbi-blast-2.17.0+-x64-win64\ncbi-blast-2.17.0+\bin\blastn.exe"
+makeblastdb_path = r"C:\Users\Alexander\Downloads\ncbi-blast-2.17.0+-x64-win64\ncbi-blast-2.17.0+\bin\makeblastdb.exe"
+
+excel_vouchers = 'Archivos_de_códigos_de_las_muestras.xlsx'
+excel_especies = 'Especies_según_códigos_de muestra.xlsx' #mismo archivo que en los otros scripts
+archivo_fasta_in = 'archivo_fasta_recién_renombrado.fasta'
+output_reporte = 'Excel_resumen_del blast.xlsx'
+
+#Distribución para verificar si funciona
+
+def normalizar_pocillo(pocillo):
+    if pd.isna(pocillo): 
+        return "N/A"
+    match = re.match(r'([A-H])(\d+)', str(pocillo).strip().upper())
+    if match:
+        return f"{match.group(1)}{int(match.group(2)):02d}"
+    return str(pocillo).strip().upper()
+
+def extraer_genero(especie):
+    if pd.isna(especie) or especie == 'N/A': 
+        return 'N/A'
+    return str(especie).split(' ')[0]
+
+def buscar_info_completa(header, tax_by_original_id, tax_by_voucher, map_coords_to_voucher):
+    header_clean = header.strip()
+    header_up = header_clean.upper()
+
+    # Prioridad 1: Coincidencia exacta con ID_ORIGINAL
+    if header_clean in tax_by_original_id:
+        return tax_by_original_id[header_clean]
+
+    # Prioridad 2: Buscar código SE (Voucher) en el header
+    se_match = re.search(r'(SE\d+[A-Z]?)', header_up)
+    if se_match and se_match.group(1) in tax_by_voucher:
+        return tax_by_voucher[se_match.group(1)]
+
+    # Prioridad 3: Buscar por coordenadas (Placa y Pocillo)
+    coords_match = re.search(r'(?:PLACA|PLATE)[\s\-_]*(\d+|[A-Z]).*?_([A-H]\d{1,2})', header_up)
+    if coords_match:
+        p_val = coords_match.group(1)
+        dic_trad = {'A': '1', 'B': '5', 'C': '7'}
+        placa = dic_trad.get(p_val, p_val)
+        pocillo = normalizar_pocillo(coords_match.group(2))
+        
+        voucher_found = map_coords_to_voucher.get((placa, pocillo))
+        if voucher_found and voucher_found in tax_by_voucher:
+            return tax_by_voucher[voucher_found]
+
+    return {'voucher': 'N/A', 'especie': 'N/A', 'genero': 'N/A', 'familia': 'N/A'}
+
+#Blast
+
+def ejecutar_proceso_blast():
+    print("Cargando y cruzando bases de datos...")
+    try:
+        # 1. Cargar Vouchers (Placa/Pocillo -> Voucher)
+        df_v = pd.read_excel(excel_vouchers, skiprows=2)
+        df_v.columns = [str(c).strip().upper() for c in df_v.columns]
+        map_coords_to_voucher = {}
+        for _, row in df_v.iterrows():
+            placa = str(row.get('PLACA', '')).strip()
+            pocillo = normalizar_pocillo(row.get('POCILLO', ''))
+            voucher = str(row.get('VOUCHER', '')).strip().upper()
+            if placa and pocillo:
+                map_coords_to_voucher[(placa, pocillo)] = voucher
+
+        # 2. Cargar Taxonomía
+        df_e = pd.read_excel(excel_especies)
+        df_e.columns = [str(c).strip().upper() for c in df_e.columns]
+        
+        tax_by_voucher = {}
+        tax_by_original_id = {}
+
+        for _, row in df_e.iterrows():
+            voucher = str(row.get('VOUCHER', 'N/A')).strip().upper()
+            especie = str(row.get('ESPECIE', 'N/A')).strip()
+            familia = str(row.get('FAMILIA', 'N/A')).strip()
+            genero = extraer_genero(especie)
+            original_id = str(row.get('ID_ORIGINAL', 'N/A')).strip()
+
+            data = {
+                'voucher': voucher,
+                'especie': especie,
+                'genero': genero,
+                'familia': familia
+            }
+
+            if voucher != 'N/A':
+                tax_by_voucher[voucher] = data
+            if original_id != 'N/A':
+                tax_by_original_id[original_id] = data
+
+        print(f"Base de datos cargada: {len(tax_by_voucher)} vouchers indexados.")
+
+    except Exception as e:
+        print(f" Error al leer Excels: {e}")
+        return
+
+    # 3. Analizar longitudes del FASTA usando Biopython
+    dict_longs = {}
+    if not os.path.exists(archivo_fasta_in):
+        print(f" No se encontró el archivo FASTA: {archivo_fasta_in}")
+        return
+
+    print(" Analizando archivo FASTA...")
+    for record in SeqIO.parse(archivo_fasta_in, "fasta"):
+        dict_longs[record.id] = len(record.seq)
+    
+    total_secuencias_fasta = len(dict_longs)
+
+    # 4. Ejecutar BLAST Optimizado (Sin perder secuencias por el camino)
+    print(" Creando base de datos temporal de BLAST...")
+    subprocess.run([makeblastdb_path, "-in", archivo_fasta_in, "-dbtype", "nucl", "-out", "db_temp"], capture_output=True)
+    
+    print(" Ejecutando BLASTn local optimizado...")
+    identidad_corte = "80"
+    comando = [
+        blastn_path, "-query", archivo_fasta_in, "-db", "db_temp", 
+        "-outfmt", "6 qseqid sseqid pident evalue length", 
+        "-max_hsps", "1",         # Evita redundancias de múltiples zonas de alineamiento por hit
+        "-perc_identity", identidad_corte    # Mayor flexibilidad para no ignorar secuencias divergentes
+    ]
+    result = subprocess.run(comando, capture_output=True, text=True)
+    
+    # Set para guardar las secuencias query que sí obtuvieron al menos un match válido alternativo
+    secuencias_con_hit = set()
+
+    if not result.stdout.strip():
+        print(" BLAST no generó ningún resultado global. Verifique las secuencias.")
+        df_best_hits = pd.DataFrame(columns=['q', 's', 'pident', 'evalue', 'length'])
+    else:
+        df_blast = pd.read_csv(io.StringIO(result.stdout), sep='\t', names=['q', 's', 'pident', 'evalue', 'length'])
+        # Filtrar auto-hits (alineamiento consigo mismo)
+        df_best_hits = df_blast[df_blast['q'] != df_blast['s']].sort_values('pident', ascending=False).drop_duplicates('q')
+        # Guardamos quiénes sí tuvieron hit real
+        secuencias_con_hit = set(df_best_hits['q'].unique())
+
+    # 5. Construcción de Reporte Final y Análisis de "Sin Match"
+    print(" Generando matriz de verificación taxonómica...")
+    registros = []
+    sin_match_lista = []
+
+    for fid, length in dict_longs.items():
+        q_tax = buscar_info_completa(fid, tax_by_original_id, tax_by_voucher, map_coords_to_voucher)
+        hit_row = df_best_hits[df_best_hits['q'] == fid]
+        
+        info = {
+            "ID_Fasta_Consulta": fid,
+            "Voucher_Q": q_tax['voucher'],
+            "Familia_Q": q_tax['familia'],
+            "Genero_Q": q_tax['genero'],
+            "Especie_Q": q_tax['especie'],
+            "Longitud_pb": length,
+            "---": ">>>",
+            "Hit_ID": "SIN HIT EN EL UMBRAL",
+            "Voucher_Hit": "N/A",
+            "Familia_Hit": "N/A",
+            "Genero_Hit": "N/A",
+            "Especie_Hit": "N/A",
+            "Identidad_%": 0,
+            "Match_Familia": "N/A",
+            "Match_Genero": "N/A",
+            "Estado_Analisis": "SIN MATCH AL ALTERNATIVO"
+        }
+
+        if not hit_row.empty:
+            row = hit_row.iloc[0]
+            s_tax = buscar_info_completa(row['s'], tax_by_original_id, tax_by_voucher, map_coords_to_voucher)
+            
+            info.update({
+                "Hit_ID": row['s'],
+                "Voucher_Hit": s_tax['voucher'],
+                "Familia_Hit": s_tax['familia'],
+                "Genero_Hit": s_tax['genero'],
+                "Especie_Hit": s_tax['especie'],
+                "Identidad_%": row['pident'],
+                "Match_Familia": "SI" if q_tax['familia'] == s_tax['familia'] and q_tax['familia'] != 'N/A' else "NO",
+                "Match_Genero": "SI" if q_tax['genero'] == s_tax['genero'] and q_tax['genero'] != 'N/A' else "NO",
+                "Estado_Analisis": "MATCH CORRECTO"
+            })
+        else:
+            # Rastrear nombres sin hit
+            sin_match_lista.append(fid)
+            
+        # El eslabón perdido: Guardar la información en la lista final
+        registros.append(info)
+
+    # Convertir a DataFrame y guardar
+    df_final = pd.DataFrame(registros)
+    df_final.to_excel(output_reporte, index=False)
+    
+   #Resumen del proceso de blast interno
+    print("\n" + "="*50)
+    print(" RESUMEN CRÍTICO DE USO DE SECUENCIAS")
+    print("="*50)
+    print(f" Total de secuencias en el FASTA: {total_secuencias_fasta}")
+    print(f" Secuencias procesadas con MATCH alternativo: {len(secuencias_con_hit)}")
+    print(f" Secuencias que quedaron SIN MATCH (Aisladas): {len(sin_match_lista)}")
+    
+    if total_secuencias_fasta == len(secuencias_con_hit):
+        print("\n ¡ÉXITO! Se utilizaron y cruzaron absolutamente TODAS las secuencias del FASTA.")
+    else:
+        print(f"\n CONTROL: Hay {len(sin_match_lista)} secuencias que no se alinearon con ninguna otra de la base de datos (bajo un {identidad_corte}% de identidad).")
+        print(" Nombres de las secuencias sin match:")
+        for idx, nombre in enumerate(sin_match_lista, 1):
+            print(f"  {idx}. {nombre}")
+            
+    print("="*50)
+    print(f" Reporte final exportado con éxito a: '{output_reporte}'")
+
+if __name__ == "__main__":
+    ejecutar_proceso_blast()

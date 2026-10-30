@@ -1,0 +1,101 @@
+import pandas as pd
+import re
+import os
+
+# CONFIGURACIÓN
+file_placas = "Archivo_distribución_de_códigos_por_placa.xlsx"
+file_especies = "Especies_según_códigos_de muestra.xlsx"
+file_fasta_in = "Secuencias_ensambladas.fasta"
+file_fasta_out = "Secuencias renombradas.fasta"
+
+def norm_pocillo(p):
+    
+    if pd.isna(p): return ""
+    m = re.search(r'([A-H])(\d+)', str(p).upper())
+    if m:
+        return f"{m.group(1)}{int(m.group(2)):02d}"
+    return str(p).upper()
+
+try:
+    print("Cargando y normalizando bases de datos...")
+    df_p = pd.read_excel(file_placas, sheet_name='PLACAS 1-7')
+    df_e = pd.read_excel(file_especies)
+
+    # Diccionario de Especies (Voucher -> Nombre)
+    # Limpiamos espacios y estandarizamos a mayúsculas
+    dict_especies = {}
+    for _, row in df_e.iterrows():
+        v_raw = str(row.get('Voucher', '')).strip().upper()
+        esp = str(row.get('Especie', 'sp')).strip().replace(" ", "_")
+        if v_raw and v_raw != 'NAN':
+            for v in v_raw.split(','):
+                v_clean = v.strip()
+                if v_clean:
+                    dict_especies[v_clean] = f"{v_clean}_{esp}"
+
+    #Coordenadas (Placa, Pocillo) -> Voucher + Especie
+    mapa_coords = {}
+    for _, row in df_p.iterrows():
+        placa = str(row.get('Placa')).split('.')[0].strip()
+        if placa == "8": continue
+        
+        pocillo = norm_pocillo(row.get('Pocillo'))
+        v_id = str(row.get('Voucher', '')).strip().upper()
+        
+        # Asignación de especies
+        nombre_final = dict_especies.get(v_id, f"{v_id}_Especie_no_en_lista")
+        if v_id and v_id not in ["CN", "NAN", ""]:
+            mapa_coords[(placa, pocillo)] = nombre_final
+
+    print(f"Diccionarios listos. {len(mapa_coords)} muestras en base de datos.")
+
+    # 3. Procesar FASTA
+    count_ok = 0
+    total_seqs = 0
+
+    with open(file_fasta_in, 'r') as f_in, open(file_fasta_out, 'w') as f_out:
+        escribir = False
+        for linea in f_in:
+            if linea.startswith(">"):
+                total_seqs += 1
+                header = linea.strip().upper()
+                nombre_nuevo = None
+
+                # BUSQUEDA por Placa y Pocillo (ej: Placa5ITS_A01)
+                # Somos más flexibles con lo que hay entre 'Placa' y el número
+                m_placa = re.search(r"PLACA\D*(\d+)", header)
+                m_pocillo = re.search(r"_([A-H]\d{1,2})", header)
+                
+                if m_placa and m_pocillo:
+                    p_num = m_placa.group(1)
+                    p_pos = norm_pocillo(m_pocillo.group(1))
+                    nombre_nuevo = mapa_coords.get((p_num, p_pos))
+
+                # BUSQUEDA por Voucher Directo (ej: SE996ITS)
+                if not nombre_nuevo:
+                    # Capturamos el SE y los números, ignorando el "ITS" que pueda seguir
+                    m_se = re.search(r"(SE\d+)", header)
+                    if m_se:
+                        v_id = m_se.group(1)
+                        # Buscamos en el diccionario de especies
+                        nombre_nuevo = dict_especies.get(v_id)
+
+                if nombre_nuevo:
+                    f_out.write(f">{nombre_nuevo}\n")
+                    count_ok += 1
+                else:
+                    f_out.write(f"{linea.strip()}_SIN_DATOS_EN_EXCEL\n")
+                
+                escribir = True
+            else:
+                if escribir:
+                    f_out.write(linea)
+
+    print(f"\n📊 RESULTADOS FINALES:")
+    print(f"Total secuencias en FASTA: {total_seqs}")
+    print(f"Identificadas con éxito:   {count_ok}")
+    print(f"No encontradas:            {total_seqs - count_ok}")
+    print(f"Archivo generado: {file_fasta_out}")
+
+except Exception as e:
+    print(f" Error: {e}")
