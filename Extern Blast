@@ -1,0 +1,220 @@
+import pandas as pd
+import subprocess
+import io
+import os
+import re
+import time
+
+# Blast PC
+blastn_path = r"C:\Users\Alexander\Downloads\ncbi-blast-2.17.0+-x64-win64\ncbi-blast-2.17.0+\bin\blastn.exe"
+
+# Configuración de base de datos remota del NCBI
+db_remota = "nt"
+pausa_entre_consultas = 1.0  
+
+excel_vouchers = 'Voucher_file.xlsx'             # 1-Voucher for each plate position
+excel_especies = 'Taxonomy_data_reference.xlsx'  # 2-Taxonomy by voucher
+archivo_fasta_in = 'Fasta_seq_file.fasta'        # 3-Fasta of sequences to analyze
+output_reporte = 'Final_report_blast_NCBI.xlsx'  # 4-Blast report
+
+
+def normalizar_pocillo(pocillo):
+    if pd.isna(pocillo):
+        return ""
+    match = re.match(r'([A-H])(\d+)', str(pocillo).strip().upper())
+    if match:
+        return f"{match.group(1)}{int(match.group(2)):02d}"
+    return str(pocillo).strip().upper()
+
+
+def ejecutar_proceso_blast_ncbi():
+    print("Cargando y cruzando bases de datos...")
+
+    map_coords_to_voucher = {}
+    tax_map_voucher = {}
+    tax_map_especie = {}
+
+    try:
+        df_v = pd.read_excel(excel_vouchers, skiprows=2)
+        df_v.columns = [str(c).strip().upper() for c in df_v.columns]
+
+        for _, row in df_v.iterrows():
+            placa = str(row.get('PLACA', '')).strip()
+            pocillo = normalizar_pocillo(row.get('POCILLO', ''))
+            voucher_raw = str(row.get('VOUCHER', '')).strip().upper()
+
+            if placa and pocillo and voucher_raw != 'NAN':
+                v_match = re.search(r'([A-Z]{2}\d+[A-Z]?)', voucher_raw)
+                voucher_clean = v_match.group(1) if v_match else voucher_raw
+                map_coords_to_voucher[(placa, pocillo)] = voucher_clean
+
+        df_e = pd.read_excel(excel_especies)
+        df_e.columns = [str(c).strip().upper() for c in df_e.columns]
+
+        for _, row in df_e.iterrows():
+            ord_val = str(row.get('ORDEN', 'N/A')).strip()
+            fam = str(row.get('FAMILIA', 'N/A')).strip()
+            esp = str(row.get('ESPECIE', 'N/A')).strip()
+            gen = esp.split(' ')[0] if esp and esp != 'N/A' else 'N/A'
+
+            data = {'orden': ord_val, 'familia': fam, 'genero': gen, 'especie': esp}
+
+            id_fasta_val = str(row.get('ID FASTA', '')).upper()
+            se_match = re.search(r'([A-Z]{2}\d+[A-Z]?)', id_fasta_val)
+            if se_match:
+                tax_map_voucher[se_match.group(1)] = data
+
+            if esp and esp.upper() != 'N/A':
+                tax_map_especie[esp.strip().lower()] = data
+
+    except Exception as e:
+        print(f"Error al leer Excels: {e}")
+        return
+
+    def buscar_info_consulta(header):
+        header_up = str(header).upper()
+
+        se_match = re.search(r'([A-Z]{2}\d+[A-Z]?)', header_up)
+        if se_match and se_match.group(1) in tax_map_voucher:
+            res = tax_map_voucher[se_match.group(1)].copy()
+            res['voucher'] = se_match.group(1)
+            return res
+
+        coords_match = re.search(r'(?:PLACA|PLATE)[\s\-_]*(\d+).*?([A-H]\d{1,2})', header_up)
+        if coords_match:
+            placa = coords_match.group(1)
+            pocillo = normalizar_pocillo(coords_match.group(2))
+            voucher = map_coords_to_voucher.get((placa, pocillo))
+            if voucher and voucher in tax_map_voucher:
+                res = tax_map_voucher[voucher].copy()
+                res['voucher'] = voucher
+                return res
+
+        return {'orden': 'N/A', 'familia': 'N/A', 'genero': 'N/A', 'especie': 'N/A', 'voucher': 'N/A'}
+
+    # Leer secuencias y longitudes del FASTA
+    print("Analizando archivo FASTA...")
+    secuencias = {}  # {header_completo: secuencia_str}
+    if not os.path.exists(archivo_fasta_in):
+        print(f"No se encuentra el archivo {archivo_fasta_in}")
+        return
+
+    with open(archivo_fasta_in, 'r', encoding='utf-8') as f:
+        curr_id = ""
+        seq = []
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if curr_id:
+                    secuencias[curr_id] = "".join(seq)
+                curr_id = line[1:].strip()
+                seq = []
+            else:
+                seq.append(line)
+        if curr_id:
+            secuencias[curr_id] = "".join(seq)
+
+    print(f"Total de secuencias a consultar en NCBI ({db_remota}): {len(secuencias)}")
+
+    # Ejecutar BLASTn remoto (-remote) secuencia por secuencia para mayor estabilidad
+    mejor_hit_por_seq = {}
+    temp_query = "_temp_query_ncbi.fasta"
+
+    try:
+        total = len(secuencias)
+        for idx, (fid, secuencia) in enumerate(secuencias.items(), start=1):
+            print(f"[{idx}/{total}] Consultando en NCBI: {fid[:45]}...")
+            with open(temp_query, 'w', encoding='utf-8') as tf:
+                tf.write(f">{fid}\n{secuencia}\n")
+
+            comando = [
+                blastn_path,
+                "-query", temp_query,
+                "-db", db_remota,
+                "-remote",
+                "-outfmt", "6 qseqid sseqid pident evalue sscinames stitle",
+                "-max_target_seqs", "5",
+                "-perc_identity", "90"
+            ]
+
+            try:
+                result = subprocess.run(comando, capture_output=True, text=True, check=True)
+                if result.stdout.strip():
+                    df_b = pd.read_csv(
+                        io.StringIO(result.stdout),
+                        sep='\t',
+                        names=['q', 's', 'pident', 'evalue', 'sscinames', 'stitle']
+                    )
+                    df_b = df_b.sort_values('pident', ascending=False)
+                    mejor_hit_por_seq[fid] = df_b.iloc[0].to_dict()
+            except subprocess.CalledProcessError as e:
+                print(f"  ⚠️ Error en consulta remota para '{fid}': {e.stderr.strip()}")
+            except Exception as e:
+                print(f"  ⚠️ Error procesando resultado de '{fid}': {e}")
+
+            if idx < total:
+                time.sleep(pausa_entre_consultas)
+    finally:
+        if os.path.exists(temp_query):
+            os.remove(temp_query)
+
+    # Construir reporte final con la misma estructura
+    print("Construyendo reporte final...")
+    registros = []
+
+    for fid, secuencia in secuencias.items():
+        length = len(secuencia)
+        m_q = buscar_info_consulta(fid)
+        hit = mejor_hit_por_seq.get(fid)
+
+        info = {
+            "ID_Fasta": fid,
+            "Voucher_Consulta": m_q['voucher'],
+            "Orden_Consulta": m_q['orden'],
+            "Familia_Consulta": m_q['familia'],
+            "Genero_Consulta": m_q['genero'],
+            "Especie_Consulta": m_q['especie'],
+            "Longitud_pb": length,
+            "Hit_ID": "SIN HIT",
+            "Voucher_Hit": "N/A",
+            "Orden_Hit": "N/A",
+            "Familia_Hit": "N/A",
+            "Genero_Hit": "N/A",
+            "Especie_Hit": "N/A",
+            "Identidad_%": 0
+        }
+
+        if hit is not None:
+            # Extraer nombre científico de sscinames (si hay varios separados por ';', toma el primero)
+            sci_raw = str(hit.get('sscinames', '')).strip()
+            especie_hit = sci_raw.split(';')[0].strip() if sci_raw and sci_raw.lower() != 'nan' else 'N/A'
+            genero_hit = especie_hit.split(' ')[0] if especie_hit and especie_hit != 'N/A' else 'N/A'
+
+            # Buscar Orden y Familia en tu tabla de referencia si la especie coincide
+            ref_hit = tax_map_especie.get(especie_hit.lower(), {})
+            orden_hit = ref_hit.get('orden', 'N/A')
+            familia_hit = ref_hit.get('familia', 'N/A')
+
+            info.update({
+                "Hit_ID": hit.get('s', 'N/A'),
+                "Voucher_Hit": "NCBI_REMOTE",
+                "Orden_Hit": orden_hit,
+                "Familia_Hit": familia_hit,
+                "Genero_Hit": genero_hit,
+                "Especie_Hit": especie_hit,
+                "Identidad_%": hit.get('pident', 0)
+            })
+
+        registros.append(info)
+
+    df_final = pd.DataFrame(registros)
+    df_final.to_excel(output_reporte, index=False)
+
+    print(f"\nReporte generado: {output_reporte}")
+    print(df_final[['ID_Fasta', 'Voucher_Consulta', 'Especie_Consulta', 'Hit_ID', 'Especie_Hit', 'Identidad_%']].head(10))
+
+
+if __name__ == "__main__":
+    ejecutar_proceso_blast_ncbi()
