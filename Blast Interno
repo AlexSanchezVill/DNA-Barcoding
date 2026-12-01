@@ -1,0 +1,180 @@
+import pandas as pd
+import subprocess
+import io
+import os
+import re
+
+#Blast path PC
+blastn_path = r"C:\Users\Alexander\Downloads\ncbi-blast-2.17.0+-x64-win64\ncbi-blast-2.17.0+\bin\blastn.exe"
+makeblastdb_path = r"C:\Users\Alexander\Downloads\ncbi-blast-2.17.0+-x64-win64\ncbi-blast-2.17.0+\bin\makeblastdb.exe"
+
+excel_vouchers = 'Voucher_file.xlsx' # 1-Voucher for each plate position
+excel_especies = 'Taxonomy_data_reference.xlsx' # 2-Taxonomy by voucher
+archivo_fasta_in = 'Fasta_seq_file.fasta' #3-Fasta of sequences to analyze
+output_reporte = 'Final_report_blast.xlsx' #4-Blast report
+
+def normalizar_pocillo(pocillo): #Correct position to  asign the correct name
+    if pd.isna(pocillo): return ""
+    match = re.match(r'([A-H])(\d+)', str(pocillo).strip().upper())
+    if match:
+        return f"{match.group(1)}{int(match.group(2)):02d}"
+    return str(pocillo).strip().upper()
+
+def ejecutar_proceso_blast(): #Integrate data bases (xlsx)
+    print("Cargando y cruzando bases de datos...")
+    
+    map_coords_to_voucher = {}
+    tax_map = {} 
+    
+    try:
+        
+        df_v = pd.read_excel(excel_vouchers, skiprows=2)
+        df_v.columns = [str(c).strip().upper() for c in df_v.columns]
+        
+        for _, row in df_v.iterrows():
+            placa = str(row.get('PLACA', '')).strip()
+            pocillo = normalizar_pocillo(row.get('POCILLO', ''))
+            voucher_raw = str(row.get('VOUCHER', '')).strip().upper()
+            
+            if placa and pocillo and voucher_raw != 'NAN':
+                # Extraer el código limpio del Voucher (ej: de SE971_ESP extrae SE971)
+                v_match = re.search(r'([A-Z]{2}\d+[A-Z]?)', voucher_raw)
+                voucher_clean = v_match.group(1) if v_match else voucher_raw
+                map_coords_to_voucher[(placa, pocillo)] = voucher_clean
+
+        
+        df_e = pd.read_excel(excel_especies)
+        df_e.columns = [str(c).strip().upper() for c in df_e.columns]
+        
+        for _, row in df_e.iterrows():
+            ord_val = str(row.get('ORDEN', 'N/A')).strip()
+            fam = str(row.get('FAMILIA', 'N/A')).strip()
+            esp = str(row.get('ESPECIE', 'N/A')).strip()
+            gen = esp.split(' ')[0] if esp != 'N/A' else 'N/A'
+            
+            data = {'orden': ord_val, 'familia': fam, 'genero': gen, 'especie': esp}
+            
+            id_fasta_val = str(row.get('ID FASTA', '')).upper()
+            # Regex flexible para capturar SE971, JG301, SE457A, etc.
+            se_match = re.search(r'([A-Z]{2}\d+[A-Z]?)', id_fasta_val)
+            if se_match:
+                tax_map[se_match.group(1)] = data
+
+    except Exception as e:
+        print(f" Error al leer Excels: {e}")
+        return
+
+    # Function to find by name
+    def buscar_info_completa(header):
+        header_up = str(header).upper()
+        
+        # Find by ID 
+        se_match = re.search(r'([A-Z]{2}\d+[A-Z]?)', header_up)
+        if se_match and se_match.group(1) in tax_map:
+            res = tax_map[se_match.group(1)].copy()
+            res['voucher'] = se_match.group(1)
+            return res
+        
+        # Find by voucher
+        coords_match = re.search(r'(?:PLACA|PLATE)[\s\-_]*(\d+).*?([A-H]\d{1,2})', header_up)
+        if coords_match:
+            placa = coords_match.group(1)
+            pocillo = normalizar_pocillo(coords_match.group(2))
+            voucher = map_coords_to_voucher.get((placa, pocillo))
+            if voucher and voucher in tax_map:
+                res = tax_map[voucher].copy()
+                res['voucher'] = voucher
+                return res
+        
+        return {'orden': 'N/A', 'familia': 'N/A', 'genero': 'N/A', 'especie': 'N/A', 'voucher': 'N/A'}
+
+    # Record lenght
+    print(" Analizando archivo FASTA...")
+    dict_longs = {}
+    if not os.path.exists(archivo_fasta_in):
+        print(f" No se encuentra el archivo {archivo_fasta_in}")
+        return
+        
+    with open(archivo_fasta_in, 'r') as f:
+        curr_id = ""; seq = []
+        for line in f:
+            if line.startswith(">"):
+                if curr_id: dict_longs[curr_id] = len("".join(seq))
+                curr_id = line[1:].strip()
+                seq = []
+            else:
+                seq.append(line.strip())
+        if curr_id: dict_longs[curr_id] = len("".join(seq))
+
+    # BLAST
+    print("Ejecutando BLASTn...")
+    try:
+        subprocess.run([makeblastdb_path, "-in", archivo_fasta_in, "-dbtype", "nucl", "-out", "db_temp"], 
+                       capture_output=True, check=True)
+        
+        comando = [blastn_path, "-query", archivo_fasta_in, "-db", "db_temp", 
+                   "-outfmt", "6 qseqid sseqid pident evalue", "-max_target_seqs", "5", "-perc_identity", "90"]
+        
+        result = subprocess.run(comando, capture_output=True, text=True, check=True)
+    except Exception as e:
+        print(f"Error al ejecutar comandos de BLAST: {e}")
+        return
+    
+    if not result.stdout.strip():
+        print("⚠️ BLAST no encontró ningún hit.")
+        df_best_hits = pd.DataFrame(columns=['q', 's', 'pident', 'evalue'])
+    else:
+        df_blast = pd.read_csv(io.StringIO(result.stdout), sep='\t', names=['q', 's', 'pident', 'evalue'])
+        df_blast = df_blast[df_blast['q'] != df_blast['s']]
+        df_best_hits = df_blast.sort_values('pident', ascending=False).drop_duplicates('q')
+
+    # Final report
+    print("Construyendo reporte final...")
+    registros = []
+    for fid, length in dict_longs.items():
+        m_q = buscar_info_completa(fid)
+        hit_row = df_best_hits[df_best_hits['q'] == fid]
+        
+        info = {
+            "ID_Fasta": fid, 
+            "Voucher_Consulta": m_q['voucher'], 
+            "Orden_Consulta": m_q['orden'],
+            "Familia_Consulta": m_q['familia'], 
+            "Genero_Consulta": m_q['genero'],
+            "Especie_Consulta": m_q['especie'], 
+            "Longitud_pb": length,
+            "Hit_ID": "SIN HIT", 
+            "Voucher_Hit": "N/A", 
+            "Orden_Hit": "N/A",
+            "Familia_Hit": "N/A", 
+            "Genero_Hit": "N/A",
+            "Especie_Hit": "N/A",
+            "Identidad_%": 0
+        }
+
+        if not hit_row.empty:
+            row = hit_row.iloc[0]
+            m_s = buscar_info_completa(row['s'])
+            info.update({
+                "Hit_ID": row['s'], 
+                "Voucher_Hit": m_s['voucher'],
+                "Orden_Hit": m_s['orden'],
+                "Familia_Hit": m_s['familia'], 
+                "Genero_Hit": m_s['genero'],
+                "Especie_Hit": m_s['especie'],
+                "Identidad_%": row['pident']
+            })
+        registros.append(info)
+
+    df_final = pd.DataFrame(registros)
+    df_final.to_excel(output_reporte, index=False)
+    
+    for ext in ['.nhr', '.nin', '.nsq']:
+        if os.path.exists(f"db_temp{ext}"): 
+            os.remove(f"db_temp{ext}")
+
+    print(f"\n Reporte generado: {output_reporte}")
+    print(df_final[['ID_Fasta', 'Voucher_Consulta', 'Especie_Consulta', 'Hit_ID', 'Identidad_%']].head(10))
+
+if __name__ == "__main__":
+    ejecutar_proceso_blast()
